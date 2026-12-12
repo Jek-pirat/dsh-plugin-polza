@@ -3,6 +3,8 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { classifyBilling } from './billing.ts'
 import type { BillingAlert } from './billing.ts'
+import { chatFetch } from './chat-transport.ts'
+import type { ChatRoute } from './chat-transport.ts'
 
 interface GatewayError {
   status?: number
@@ -14,12 +16,13 @@ interface RequestState {
   apiKey: string | undefined
   error: GatewayError | undefined
   reasoningEffort: string | undefined
+  chatRoute: ChatRoute | undefined
 }
 
 const requestState = new AsyncLocalStorage<RequestState>()
 const MAX_ERROR_BYTES = 64 * 1024
 
-export function gatewayRequest(): Pick<RequestState, 'reasoningEffort'> | undefined {
+export function gatewayRequest(): Pick<RequestState, 'reasoningEffort' | 'chatRoute'> | undefined {
   return requestState.getStore()
 }
 
@@ -65,9 +68,10 @@ export function gatewayFetch(fetch: typeof globalThis.fetch, apiKey: string | un
   const state = requestState.getStore()
   if (state === undefined) return fetch
   state.apiKey = apiKey
+  const send = chatFetch(fetch, state.chatRoute)
   return async (...args) => {
     state.error = undefined
-    const response = await fetch(...args)
+    const response = await send(...args)
     const json = /\b(?:application\/json|[\w.-]+\+json)\b/iu.test(response.headers.get('content-type') ?? '')
     if (!response.ok || json) {
       const body = await readErrorBody(response).catch(() => '')
@@ -106,8 +110,9 @@ export async function* withGatewayErrors(
   stream: () => AsyncIterable<StreamChunk>,
   report: (alert: BillingAlert) => void,
   reasoningEffort?: string,
+  chatRoute?: ChatRoute,
 ): AsyncIterable<StreamChunk> {
-  const state: RequestState = { apiKey: undefined, error: undefined, reasoningEffort }
+  const state: RequestState = { apiKey: undefined, error: undefined, reasoningEffort, chatRoute }
   let iterator: AsyncIterator<StreamChunk> | undefined
   try {
     const source = requestState.run(state, () => stream()[Symbol.asyncIterator]())

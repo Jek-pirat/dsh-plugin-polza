@@ -36,7 +36,7 @@ import clsx from 'clsx'
 import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client'
 import {
   IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular, IconChevronUpOutlineRegular, IconCloseFillRegular,
-  IconDataOutlineRegular, IconQuestionOutlineRegular, IconWarningOutlineRegular, Input, isMobileDevice, rankByName, StateDot, Tag, Toast,
+  IconDataOutlineRegular, IconQuestionOutlineRegular, IconWarningOutlineRegular, Input, isMobileDevice, StateDot, Tag, Toast,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ModelLabelOwner, ModelSelectInjected } from '@deepseek-ai/dsh-client-ui-model-selection/client'
@@ -46,6 +46,7 @@ import { BRAND_LIME, PolzaMark } from '../brand.tsx'
 import { useModelProvider } from './useModelProvider.ts'
 import css from './ModelSelect.module.css'
 import { orderModelProviders } from './provider-order.ts'
+import { rankByName } from './rank-by-name.ts'
 import { providerReasoningLevels } from '../../provider-reasoning.ts'
 import type { ReasoningLevel } from '../../reasoning.ts'
 

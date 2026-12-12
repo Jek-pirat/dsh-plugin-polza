@@ -15,6 +15,7 @@ import type { SessionSpend, SpendLedger } from './spend.ts'
 import type { BillingAlert } from './billing.ts'
 import type { UpdateResult, UpdateStatus } from './startup-update.ts'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { PolzaEndpoints } from './endpoints.ts'
 
 export const API_PREFIX = '/api/polza'
 const MAX_BODY = 64 * 1024
@@ -22,6 +23,7 @@ const ACCOUNT_TTL_MS = 20_000
 
 export interface PolzaApiDeps {
   baseUrl: string
+  endpoints: PolzaEndpoints
   currentKey: () => Promise<string | undefined>
   saveKey: (key: string) => Promise<void>
   removeKey: () => Promise<void>
@@ -119,7 +121,13 @@ export class PolzaApi {
     let account: PolzaAccount | null = null
     if (key !== undefined) {
       if (refresh || this.account === undefined || this.account.key !== key || Date.now() - this.account.at > ACCOUNT_TTL_MS) {
-        this.account = { key, at: Date.now(), value: await fetchPolzaAccount(this.deps.baseUrl, key) }
+        const value = await this.deps.endpoints.apiBase(key)
+          .then(base => fetchPolzaAccount(base, key))
+          .catch((error: unknown): PolzaAccount => ({
+            balance: null, key: null, revoked: false,
+            errors: [error instanceof Error ? error.message : String(error)],
+          }))
+        this.account = { key, at: Date.now(), value }
       }
       account = this.account.value
     }
@@ -142,12 +150,23 @@ export class PolzaApi {
   async startLogin(): Promise<{ url: string }> {
     this.login.cancel?.()
     const controller = new AbortController()
-    const flow = await startLoopbackLogin({ baseUrl: this.deps.baseUrl, appName: 'DeepSeek Harness', signal: controller.signal })
-    this.login = { pending: true, url: flow.url, error: null, cancel: () => { controller.abort() } }
+    const pending = { pending: true, url: null, error: null, cancel: () => { controller.abort() } }
+    this.login = pending
+    const flow = await startLoopbackLogin({
+      baseUrl: this.deps.baseUrl,
+      selectBase: (authorize, signal) => this.deps.endpoints.loginBase(authorize, signal),
+      appName: 'DeepSeek Harness', signal: controller.signal,
+    }).catch((error: unknown) => {
+      if (this.login === pending) this.login = { pending: false, url: null, error: null }
+      throw error
+    })
+    this.login = { ...pending, url: flow.url }
     openInBrowser(flow.url)
     flow.key
       .then(async (key) => {
+        if (controller.signal.aborted) return
         await this.deps.saveKey(key)
+        if (controller.signal.aborted) return
         this.account = undefined
         this.login = { pending: false, url: null, error: null }
       })

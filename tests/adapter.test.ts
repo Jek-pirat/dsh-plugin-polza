@@ -13,7 +13,7 @@ import { providerReasoningLevels } from '../src/provider-reasoning.ts'
 import { buildPolzaProfile, POLZA_AUTH } from '../src/route.ts'
 import { withGatewayErrors } from '../src/gateway-errors.ts'
 
-const requests: { auth: string | undefined; body: Record<string, unknown> }[] = []
+const requests: { path: string | undefined; auth: string | undefined; body: Record<string, unknown> }[] = []
 let baseUrl = ''
 const balanceMessage = 'Недостаточно средств. Требуется: 1 ₽, доступно: 0,40 ₽ (баланс: 0,40 ₽)'
 const keyLimitMessage = 'Достигнут дневной лимит по сумме. Доступно: 0,40 ₽'
@@ -36,7 +36,7 @@ const server = createServer((req, res) => {
   req.on('data', (chunk: Buffer) => { raw += chunk.toString() })
   req.on('end', () => {
     const body = JSON.parse(raw) as Record<string, unknown>
-    requests.push({ auth: req.headers.authorization, body })
+    requests.push({ path: req.url, auth: req.headers.authorization, body })
     const failure = gatewayFailures.find(({ name }) => JSON.stringify(body.messages).includes(`gateway-test:${name}:`))
     if (failure !== undefined) {
       const plain = typeof failure.payload === 'string'
@@ -70,6 +70,52 @@ function adapter(modelProviders?: (id: string) => readonly string[] | undefined,
 }
 
 describe('polza route on PiAiAdapter', () => {
+  it('disables Harness retries for Polza after an ambiguous failure', () => {
+    expect(adapter().providerRetryPolicy('polza')).toMatchObject({ mode: 'normal', maxRetries: 0 })
+  })
+
+  it('sends a prepared generation to the chosen API URL once', async () => {
+    const model = 'anthropic/claude-sonnet-5.5'
+    const call = await adapter().prepareCall('polza', model)
+    const before = requests.length
+    const chunks: StreamChunk[] = []
+    for await (const chunk of withGatewayErrors(() => call.stream({
+      provider: 'polza', model,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'fixture' }] }],
+    } as never), () => {}, undefined, { baseUrl: `${baseUrl}/alternate` })) chunks.push(chunk)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish' })
+    expect(requests.slice(before)).toMatchObject([
+      { path: '/api/v1/alternate/chat/completions', auth: `Bearer ${testApiKey}` },
+    ])
+  })
+
+  it('recovers the next turn of the same chat when the primary stops accepting connections', async () => {
+    const primary = createServer()
+    await new Promise<void>(resolve => { primary.listen(0, '127.0.0.1', resolve) })
+    const offlineUrl = `http://127.0.0.1:${(primary.address() as AddressInfo).port}/api/v1`
+    await new Promise<void>((resolve, reject) => primary.close(error => { if (error) reject(error); else resolve() }))
+
+    const model = 'anthropic/claude-sonnet-5.5'
+    const call = await adapter().prepareCall('polza', model)
+    const run = async (base: string, alternateAfterConnectFailure?: () => string) => {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of withGatewayErrors(() => call.stream({
+        provider: 'polza', model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'test turn' }] }],
+      } as never), () => {}, undefined, { baseUrl: base, alternateAfterConnectFailure })) chunks.push(chunk)
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    }
+
+    const before = requests.length
+    await run(baseUrl)
+    let switched = 0
+    await run(offlineUrl, () => { switched++; return `${baseUrl}/alternate` })
+    expect(switched).toBe(1)
+    expect(requests.slice(before).map(request => request.path)).toEqual([
+      '/api/v1/chat/completions', '/api/v1/alternate/chat/completions',
+    ])
+  })
+
   it('sends explicit levels only to compatible routes and distinguishes Off from provider default', async () => {
     let selected: string[] = []
     const llm = adapter(() => selected, [

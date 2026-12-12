@@ -22,7 +22,7 @@ import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-settings'
 import z from '@deepseek-ai/schemastery'
-import { assertUsableApiKey, LlmError, resolveImageAttachmentAccess } from '@deepseek-ai/dsh-llm'
+import { INVALID_CREDENTIAL_CODE, LlmError, resolveImageAttachmentAccess } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { BillingAlert } from './billing.ts'
 import { withGatewayErrors } from './gateway-errors.ts'
@@ -53,6 +53,8 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { SpeechProviderId } from '@deepseek-ai/dsh-experimental-speech-to-text'
 import type {} from '@deepseek-ai/dsh-client-connection'
+import { PolzaEndpoints } from './endpoints.ts'
+import type { ChatRoute } from './chat-transport.ts'
 
 export const name = 'llm-polza'
 export const inject = ['llm']
@@ -91,6 +93,7 @@ class PolzaAdapter extends PiAiAdapter {
       loadProviders: (model: string) => Promise<unknown>
       billing: (alert: BillingAlert) => void
       usage: (options: GenerateOptions, chunk: StreamChunk) => void
+      chatRoute: () => Promise<ChatRoute>
     },
   ) {
     super(options)
@@ -99,7 +102,9 @@ class PolzaAdapter extends PiAiAdapter {
   private wrap(options: GenerateOptions, inner: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> {
     const hooks = this.hooks
     return (async function* () {
-      for await (const chunk of withGatewayErrors(inner, hooks.billing, options.reasoningEffort)) {
+      const route = await hooks.chatRoute()
+      options.signal?.throwIfAborted()
+      for await (const chunk of withGatewayErrors(inner, hooks.billing, options.reasoningEffort, route)) {
         if (chunk.type === 'usage') hooks.usage(options, chunk)
         yield chunk
       }
@@ -137,6 +142,7 @@ class PolzaAdapter extends PiAiAdapter {
 
 export function apply(ctx: Context, config: Config): void {
   const baseUrl = trimSlash(config.baseURL)
+  const endpoints = new PolzaEndpoints(baseUrl)
   const inferenceUrl = `${baseUrl}/v1`
   const keyName = () => config.apiKeyEnv.get()
   const keyRef = () => credentialRef(keyName())
@@ -144,6 +150,7 @@ export function apply(ctx: Context, config: Config): void {
 
   const catalog = new PolzaCatalogStore({
     baseUrl,
+    resolveBaseUrl: async () => endpoints.apiBase(await currentKey().catch(() => undefined)),
     cachePath: join(dshHome(), 'polza', 'catalog.json'),
     ttlMs: config.catalogTtlHours * 3_600_000,
     onChange: () => { memo = undefined; modelsUpdated() },
@@ -235,7 +242,15 @@ export function apply(ctx: Context, config: Config): void {
     const value = credentials !== undefined
       ? (await credentials.resolve(ref))?.value
       : launchEnvironmentOf(ctx).get(ref)?.value
-    return value === undefined || value.length === 0 ? undefined : assertUsableApiKey(value, 'dsh-plugin-polza', ref)
+    if (value === undefined || value.length === 0) return undefined
+    const key = value.trim()
+    if (!/^[\x21-\x7E]+$/.test(key)) {
+      throw new LlmError(
+        `Польза: сохраните в ${ref} только ключ API, без пробелов внутри и недопустимых символов.`,
+        INVALID_CREDENTIAL_CODE,
+      )
+    }
+    return key
   }
 
   const adapter = new PolzaAdapter({
@@ -264,6 +279,10 @@ export function apply(ctx: Context, config: Config): void {
       : Promise.resolve(),
     billing: (alert) => { api.reportBilling(alert) },
     usage: (options, chunk) => { api.reportUsage(options, chunk) },
+    chatRoute: async () => {
+      const key = await currentKey()
+      return key === undefined ? { baseUrl: inferenceUrl } : endpoints.chatRoute(key)
+    },
   })
 
   ctx.llm.registerAdapter([PROVIDER], adapter)
@@ -282,6 +301,8 @@ export function apply(ctx: Context, config: Config): void {
   ctx.effect(() => {
     const timer = setInterval(() => { void catalog.refresh() }, Math.max(config.catalogTtlHours, 0.25) * 3_600_000)
     void catalog.start()
+    // A warm disk catalog may skip network refresh entirely.
+    void currentKey().then(key => key === undefined ? undefined : endpoints.apiBase(key)).catch(() => {})
     return () => { clearInterval(timer) }
   })
 
@@ -341,6 +362,7 @@ export function apply(ctx: Context, config: Config): void {
   }
   const api = new PolzaApi({
     baseUrl,
+    endpoints,
     currentKey,
     saveKey,
     removeKey,
@@ -361,7 +383,7 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.inject(['tools'], (child) => {
     registerMediaTools(child, {
-      baseUrl,
+      apiBase: key => endpoints.apiBase(key),
       apiKey: async () => {
         const key = await currentKey()
         if (key === undefined) throw new Error('нет ключа Пользы: войдите в Настройки → Польза')
@@ -385,7 +407,9 @@ export function apply(ctx: Context, config: Config): void {
         const key = await currentKey()
         if (key === undefined) throw new Error('нет ключа Пользы: войдите в Настройки → Польза')
         const started = Date.now()
-        const text = await transcribe(baseUrl, key, input.audio, 'audio/wav', {
+        const speechBase = await endpoints.apiBase(key)
+        signal?.throwIfAborted()
+        const text = await transcribe(speechBase, key, input.audio, 'audio/wav', {
           ...input.language === 'auto' ? {} : { language: input.language }, signal,
         })
         return { text, audioSeconds: Math.max(0, input.audio.byteLength - 44) / 32_000, inferenceSeconds: (Date.now() - started) / 1000 }
@@ -396,6 +420,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.inject(['commands'], (child) => {
     registerPolzaCommand(child, {
       baseUrl,
+      endpoints,
       keyName,
       currentKey,
       saveKey,

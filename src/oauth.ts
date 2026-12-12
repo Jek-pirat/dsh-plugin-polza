@@ -44,6 +44,7 @@ export async function exchangeCode(
 ): Promise<string> {
   const response = await fetchImpl(`${trimSlash(baseUrl)}/auth/token`, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({
       grant_type: 'authorization_code',
@@ -91,6 +92,7 @@ const DONE_HTML = '<!doctype html><meta charset="utf-8"><title>Polza</title>'
 /** Поднять коллбэк на 127.0.0.1 и вернуть URL согласия плюс обещание ключа. */
 export async function startLoopbackLogin(options: {
   baseUrl: string
+  selectBase?: (authorizeForBase: (base: string) => string, signal?: AbortSignal) => Promise<string>
   appName: string
   signal?: AbortSignal
   fetchImpl?: typeof fetch
@@ -98,6 +100,7 @@ export async function startLoopbackLogin(options: {
   const pkce = createPkce()
   let settle!: { resolve: (key: string) => void; reject: (error: unknown) => void }
   const key = new Promise<string>((resolve, reject) => { settle = { resolve, reject } })
+  let baseUrl = options.baseUrl
   let callbackUrl = ''
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -111,7 +114,7 @@ export async function startLoopbackLogin(options: {
       settle.reject(error)
       return
     }
-    exchangeCode(options.baseUrl, { code: parsed.code, verifier: pkce.verifier, callbackUrl }, options.fetchImpl)
+    exchangeCode(baseUrl, { code: parsed.code, verifier: pkce.verifier, callbackUrl }, options.fetchImpl)
       .then((apiKey) => {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(DONE_HTML)
         settle.resolve(apiKey)
@@ -136,7 +139,15 @@ export async function startLoopbackLogin(options: {
     server.closeAllConnections()
   }
   void key.then(close, close)
-  return { url: authorizeUrl(options.baseUrl, pkce, callbackUrl, options.appName), key, close }
+  const authorizeForBase = (base: string) => authorizeUrl(base, pkce, callbackUrl, options.appName)
+  try {
+    baseUrl = await (options.selectBase?.(authorizeForBase, options.signal) ?? baseUrl)
+    options.signal?.throwIfAborted()
+    return { url: authorizeForBase(baseUrl), key, close }
+  } catch (error) {
+    settle.reject(error)
+    throw error
+  }
 }
 
 /** Команда открытия URL. На Windows не `cmd /c start`: cmd режет URL по `&`
