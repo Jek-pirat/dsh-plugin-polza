@@ -14,7 +14,7 @@ export { IMAGE_TOOL, VIDEO_TOOL } from './tool-names.ts'
 import { IMAGE_TOOL, VIDEO_TOOL } from './tool-names.ts'
 
 export interface ToolDeps {
-  baseUrl: string
+  apiBase: (key: string) => Promise<string>
   apiKey: () => Promise<string>
   attachments: () => Context['attachments'] | undefined
   /** Учесть стоимость генерации в расходе сессии. */
@@ -145,7 +145,10 @@ export function registerMediaTools(ctx: Context, deps: ToolDeps): void {
       const { cwd, dir } = await outputDir(exec.agent, exec.signal)
       const model = args.model ?? DEFAULT_IMAGE_MODEL
       const images = await inputImages(args.input_images, cwd)
-      const result = await generateMedia(deps.baseUrl, await deps.apiKey(), {
+      const key = await deps.apiKey()
+      const baseUrl = await deps.apiBase(key)
+      exec.signal?.throwIfAborted()
+      const result = await generateMedia(baseUrl, key, {
         kind: 'image', model, signal: exec.signal,
         input: {
           prompt: args.prompt,
@@ -181,7 +184,10 @@ export function registerMediaTools(ctx: Context, deps: ToolDeps): void {
       const { cwd, dir } = await outputDir(exec.agent, exec.signal)
       const model = args.model ?? DEFAULT_VIDEO_MODEL
       const images = await inputImages(args.start_image ? [args.start_image] : undefined, cwd)
-      const result = await generateMedia(deps.baseUrl, await deps.apiKey(), {
+      const key = await deps.apiKey()
+      const baseUrl = await deps.apiBase(key)
+      exec.signal?.throwIfAborted()
+      const result = await generateMedia(baseUrl, key, {
         kind: 'video', model, signal: exec.signal,
         input: {
           prompt: args.prompt,

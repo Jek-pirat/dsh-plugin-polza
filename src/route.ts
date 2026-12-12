@@ -96,17 +96,21 @@ export function buildPolzaProfile(input: PolzaProfileInput): ResolvedPiAiProvide
       },
     } as T
   }
+  const routedModel = (model: Model<Api>): Model<Api> => {
+    const baseUrl = gatewayRequest()?.chatRoute?.baseUrl
+    return baseUrl === undefined || baseUrl === model.baseUrl ? model : { ...model, baseUrl }
+  }
   const piProvider = {
     id: provider,
     name: displayName,
     ...models[0] === undefined ? {} : { baseUrl: models[0].baseUrl },
     auth: harnessApiKeyAuth(),
     getModels: () => models,
-    stream: (model, context, options) => api.stream(model, context, {
+    stream: (model, context, options) => api.stream(routedModel(model), context, {
       ...withProvider(model.id, options),
       fetch: gatewayFetch(options?.fetch ?? globalThis.fetch, options?.apiKey),
     }),
-    streamSimple: (model, context, options) => api.streamSimple(model, context, {
+    streamSimple: (model, context, options) => api.streamSimple(routedModel(model), context, {
       ...withProvider(model.id, options),
       fetch: gatewayFetch(options?.fetch ?? globalThis.fetch, options?.apiKey),
     }),
@@ -121,7 +125,9 @@ export function buildPolzaProfile(input: PolzaProfileInput): ResolvedPiAiProvide
     imageOffloadCountQuantum: 10,
     requestImagePixelBudget: 2048 * 2048,
     requestImageMaxBytes: 1024 * 1024,
-    retryPolicy: resolveRetryPolicy(undefined, input.retryPath ?? 'llm-polza.retryPolicy'),
+    // The transport handles failures before sending. Harness recovery cannot tell
+    // whether a POST with a missing response already reached the billing gateway.
+    retryPolicy: resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, input.retryPath ?? 'llm-polza.retryPolicy'),
     piProvider,
     modelErrors: new Map(),
     configuredMaxTokens: new Map(),

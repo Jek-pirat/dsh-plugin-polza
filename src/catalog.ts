@@ -53,6 +53,7 @@ interface CacheFile {
 
 export interface CatalogStoreOptions {
   baseUrl: string
+  resolveBaseUrl?: () => Promise<string>
   /** Файл кэша; undefined — без диска. */
   cachePath?: string
   ttlMs: number
@@ -99,7 +100,7 @@ export class PolzaCatalogStore {
     if (cached !== undefined && cached.expiresAt > this.now()) return Promise.resolve(cached.entries)
     const pending = this.pendingProviders.get(id)
     if (pending !== undefined) return pending
-    const load = fetchModelProviders(this.options.baseUrl, id).then(entries => {
+    const load = this.baseUrl().then(base => fetchModelProviders(base, id)).then(entries => {
       this.providerDetails.set(id, { entries, expiresAt: this.now() + PROVIDER_DETAILS_TTL_MS })
       this.options.onProvidersChange?.()
       return entries
@@ -121,7 +122,7 @@ export class PolzaCatalogStore {
   /** Обновить, если кэш старше ttl (или `force`). Ошибка оставляет прежний снимок. */
   refresh(force = false): Promise<void> {
     if (!force && this.models.length > 0 && this.now() - this.fetchedAt < this.options.ttlMs) return Promise.resolve()
-    this.pending ??= this.load(this.options.baseUrl)
+    this.pending ??= this.baseUrl().then(this.load)
       .then(async (models) => {
         this.fetchedAt = this.now()
         this.publish(models)
@@ -130,6 +131,10 @@ export class PolzaCatalogStore {
       .catch((error: unknown) => { this.options.onError?.(error) })
       .finally(() => { this.pending = undefined })
     return this.pending
+  }
+
+  private baseUrl(): Promise<string> {
+    return this.options.resolveBaseUrl?.() ?? Promise.resolve(this.options.baseUrl)
   }
 
   private publish(models: readonly PolzaCatalogModel[]): void {

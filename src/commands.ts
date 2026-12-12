@@ -6,9 +6,11 @@ import type { PolzaCatalogStore } from './catalog.ts'
 import { formatPolzaPriceLabel } from './contract.ts'
 import type { PolzaCatalogModel } from './contract.ts'
 import { openInBrowser, startLoopbackLogin } from './oauth.ts'
+import type { PolzaEndpoints } from './endpoints.ts'
 
 export interface PolzaCommandDeps {
   baseUrl: string
+  endpoints: PolzaEndpoints
   keyName: () => string
   currentKey: () => Promise<string | undefined>
   saveKey: (key: string) => Promise<void>
@@ -38,7 +40,11 @@ function line(model: PolzaCatalogModel): string {
 export function registerPolzaCommand(ctx: Context, deps: PolzaCommandDeps): void {
   const handlers: Record<string, (rest: string, signal: AbortSignal) => Promise<CommandResult>> = {
     async login(_rest, signal) {
-      const login = await startLoopbackLogin({ baseUrl: deps.baseUrl, appName: 'DeepSeek Harness', signal })
+      const login = await startLoopbackLogin({
+        baseUrl: deps.baseUrl,
+        selectBase: (authorize, probeSignal) => deps.endpoints.loginBase(authorize, probeSignal),
+        appName: 'DeepSeek Harness', signal,
+      })
       openInBrowser(login.url)
       ctx.logger.info(`[dsh-plugin-polza] вход: ${login.url}`)
       try {
@@ -46,7 +52,8 @@ export function registerPolzaCommand(ctx: Context, deps: PolzaCommandDeps): void
       } finally {
         login.close()
       }
-      const account = await fetchPolzaAccount(deps.baseUrl, (await deps.currentKey()) ?? '')
+      const key = (await deps.currentKey()) ?? ''
+      const account = await fetchPolzaAccount(await deps.endpoints.apiBase(key), key)
       return ok(`Вход выполнен, ключ сохранён в ${deps.keyName()}. Модели Polza появились в пикере.\n${formatAccount(account)}`)
     },
 
@@ -65,7 +72,7 @@ export function registerPolzaCommand(ctx: Context, deps: PolzaCommandDeps): void
     async balance() {
       const key = await deps.currentKey()
       if (key === undefined) return fail('Нет ключа Пользы. /polza login')
-      return ok(formatAccount(await fetchPolzaAccount(deps.baseUrl, key)))
+      return ok(formatAccount(await fetchPolzaAccount(await deps.endpoints.apiBase(key), key)))
     },
 
     async models() {
