@@ -48,6 +48,20 @@ export function fallbackModel(id: string, provider: string, baseUrl: string): Mo
   } as Model<Api>
 }
 
+// The plugin supplies a resolved profile directly, so the runtime cannot fill its defaults.
+const MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_IMAGE_BYTES = 1024 * 1024
+const imageRequestLimits = {
+  maxRequestImageBytes: MAX_REQUEST_IMAGE_BYTES,
+  maxRequestImages: 50,
+  imageOffloadCountQuantum: 10,
+  requestImagePixelBudget: 2048 * 2048,
+  requestImageMaxBytes: MAX_IMAGE_BYTES, // Harness 0.2
+  maxImageBytes: MAX_IMAGE_BYTES, // Harness 0.3
+  // Allocate the same raw-byte budget after accounting for base64 expansion.
+  requestImageBudgetCount: Math.floor(MAX_REQUEST_IMAGE_BYTES * 3 / (4 * MAX_IMAGE_BYTES)),
+}
+
 export interface PolzaProfileInput {
   models: readonly Model<Api>[]
   keyRef: CredentialRef
@@ -120,11 +134,7 @@ export function buildPolzaProfile(input: PolzaProfileInput): ResolvedPiAiProvide
     displayName,
     apiKeyEnv: input.keyRef,
     streamIdleTimeoutMs: 300_000,
-    maxRequestImageBytes: 20 * 1024 * 1024,
-    maxRequestImages: 50,
-    imageOffloadCountQuantum: 10,
-    requestImagePixelBudget: 2048 * 2048,
-    requestImageMaxBytes: 1024 * 1024,
+    ...imageRequestLimits,
     // The transport handles failures before sending. Harness recovery cannot tell
     // whether a POST with a missing response already reached the billing gateway.
     retryPolicy: resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, input.retryPath ?? 'llm-polza.retryPolicy'),

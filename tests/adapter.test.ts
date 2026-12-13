@@ -1,8 +1,9 @@
 // Реальный PiAiAdapter из dsh-llm-pi-ai против фейковой Пользы (SSE Chat Completions).
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import type { ImageAttachmentRef, ImageRequestTarget } from '@deepseek-ai/dsh-attachment/types'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { readFileSync } from 'node:fs'
@@ -61,15 +62,63 @@ beforeAll(async () => {
 })
 afterAll(() => { server.close() })
 
-function adapter(modelProviders?: (id: string) => readonly string[] | undefined, details?: readonly PolzaModelProvider[]) {
+type ResolveAttachments = NonNullable<ConstructorParameters<typeof PiAiAdapter>[0]['resolveAttachments']>
+
+function adapter(
+  modelProviders?: (id: string) => readonly string[] | undefined,
+  details?: readonly PolzaModelProvider[],
+  resolveAttachments?: ResolveAttachments,
+) {
   const catalog = parsePolzaCatalog(JSON.parse(readFileSync(new URL('./fixtures/catalog.json', import.meta.url), 'utf8')))
   const levels = details === undefined ? undefined : providerReasoningLevels(new Map(details.map(({ name, reasoningLevels }) => [name, reasoningLevels])))
   const models = catalog.map(model => toPiModel(model, 'polza', baseUrl, levels))
   const profiles = new Map([['polza', buildPolzaProfile({ models, keyRef: credentialRef('POLZA_API_KEY'), modelProviders, providerDetails: () => details })]])
-  return new PiAiAdapter({ profiles: () => profiles, resolveApiKey: () => Promise.resolve(testApiKey), auth: POLZA_AUTH })
+  return new PiAiAdapter({ profiles: () => profiles, resolveApiKey: () => Promise.resolve(testApiKey), auth: POLZA_AUTH, resolveAttachments })
 }
 
 describe('polza route on PiAiAdapter', () => {
+  it('preserves a finite 1 MiB image budget on both Harness adapter contracts', () => {
+    const profile = buildPolzaProfile({ models: [], keyRef: credentialRef('POLZA_API_KEY') })
+    expect(profile).toMatchObject({
+      requestImageMaxBytes: 1024 * 1024,
+      maxImageBytes: 1024 * 1024,
+      requestImageBudgetCount: 15,
+      maxRequestImageBytes: 20 * 1024 * 1024,
+    })
+  })
+
+  it('sends an admitted chat image as inline image data to the model gateway', async () => {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAd0lEQVR4XrXCB5ECAAADwRMRsXR4en06mIsYVNzOkkHVZFg1GVVNxlWTSdVkWjWZVU3mVZNF1eSvarKsmqyqJuuqyaZqsq2a7Kom+6rJoWpyrJqcqibnqsmlavJfNblWTW5Vk3vV5FE1eVZNXlWTd9XkUzX5Vv0DpQHeTHLj1yYAAAAASUVORK5CYII='
+    const data = Buffer.from(png, 'base64')
+    const attachment: ImageAttachmentRef = {
+      attachmentId: 'fixture' as ImageAttachmentRef['attachmentId'],
+      mediaType: 'image/png', bytes: data.length, width: 32, height: 32,
+    }
+    const readImageRequest = vi.fn(async (_ref: ImageAttachmentRef, _target: ImageRequestTarget) => ({
+      attachment, data, bytes: data.length, mediaType: 'image/png', width: 32, height: 32,
+      depth: 'uchar', space: 'srgb', hasAlpha: false, variantId: 'fixture',
+    }))
+    const model = 'anthropic/claude-sonnet-5.5'
+    const attachmentStore = { readImageRequest } as unknown as ReturnType<ResolveAttachments>
+    const call = await adapter(undefined, undefined, () => attachmentStore).prepareCall('polza', model)
+    const before = requests.length
+    const chunks: StreamChunk[] = []
+    for await (const chunk of call.stream({
+      provider: 'polza', model,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'fixture' }, { type: 'image', attachment }] }],
+    } as never)) chunks.push(chunk)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    expect(readImageRequest).toHaveBeenCalledTimes(1)
+    const target = readImageRequest.mock.calls[0]?.[1]
+    expect(target).toMatchObject({ width: 32, height: 32 })
+    const byteLimit = target && ('maxImageBytes' in target ? target.maxImageBytes : target.maxBytes)
+    expect(byteLimit).toBe(1024 * 1024)
+    expect(requests.slice(before)).toHaveLength(1)
+    expect(requests.at(-1)?.body.messages).toEqual(expect.arrayContaining([expect.objectContaining({
+      role: 'user', content: expect.arrayContaining([{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + png } }]),
+    })]))
+  })
+
   it('disables Harness retries for Polza after an ambiguous failure', () => {
     expect(adapter().providerRetryPolicy('polza')).toMatchObject({ mode: 'normal', maxRetries: 0 })
   })
