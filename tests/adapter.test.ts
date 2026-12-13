@@ -7,7 +7,7 @@ import type { ImageAttachmentRef, ImageRequestTarget } from '@deepseek-ai/dsh-at
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { readFileSync } from 'node:fs'
-import { parsePolzaCatalog } from '../src/contract.ts'
+import { parsePolzaCatalog, parsePolzaCatalogEntry } from '../src/contract.ts'
 import type { PolzaModelProvider } from '../src/contract.ts'
 import { toPiModel } from '../src/models.ts'
 import { providerReasoningLevels } from '../src/provider-reasoning.ts'
@@ -19,6 +19,11 @@ let baseUrl = ''
 const balanceMessage = 'Недостаточно средств. Требуется: 1 ₽, доступно: 0,40 ₽ (баланс: 0,40 ₽)'
 const keyLimitMessage = 'Достигнут дневной лимит по сумме. Доступно: 0,40 ₽'
 const testApiKey = 'pza_test_key_123456'
+const minimaxM4Id = 'minimax/minimax-m4'
+const minimaxM4Catalog = parsePolzaCatalogEntry({
+  id: minimaxM4Id, name: 'MiniMax: MiniMax M4', context_length: 1_000_000, max_completion_tokens: 524_288,
+  reasoning: { mandatory: true, supported_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+})
 const gatewayFailures = [
   { name: 'validation', status: 400, payload: { error: { message: 'Поле temperature должно быть числом' } }, message: 'Поле temperature должно быть числом', code: 'INVALID_REQUEST' },
   { name: 'authentication', status: 401, payload: { message: `Ключ ${testApiKey} отозван` }, message: 'Ключ [REDACTED] отозван', code: 'POLZA_AUTH' },
@@ -38,6 +43,11 @@ const server = createServer((req, res) => {
   req.on('end', () => {
     const body = JSON.parse(raw) as Record<string, unknown>
     requests.push({ path: req.url, auth: req.headers.authorization, body })
+    if (body.model === minimaxM4Id && Number(body.max_tokens) > 262_144) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('event: error\ndata: {"error":{"message":"MiniMax-M4 does not support max tokens > 262144"}}\n\n')
+      return
+    }
     const failure = gatewayFailures.find(({ name }) => JSON.stringify(body.messages).includes(`gateway-test:${name}:`))
     if (failure !== undefined) {
       const plain = typeof failure.payload === 'string'
@@ -71,12 +81,31 @@ function adapter(
 ) {
   const catalog = parsePolzaCatalog(JSON.parse(readFileSync(new URL('./fixtures/catalog.json', import.meta.url), 'utf8')))
   const levels = details === undefined ? undefined : providerReasoningLevels(new Map(details.map(({ name, reasoningLevels }) => [name, reasoningLevels])))
-  const models = catalog.map(model => toPiModel(model, 'polza', baseUrl, levels))
+  if (minimaxM4Catalog === null) throw new Error('Invalid MiniMax M4 catalog fixture')
+  const models = [...catalog, minimaxM4Catalog].map(model => toPiModel(model, 'polza', baseUrl, levels))
   const profiles = new Map([['polza', buildPolzaProfile({ models, keyRef: credentialRef('POLZA_API_KEY'), modelProviders, providerDetails: () => details })]])
   return new PiAiAdapter({ profiles: () => profiles, resolveApiKey: () => Promise.resolve(testApiKey), auth: POLZA_AUTH, resolveAttachments })
 }
 
 describe('polza route on PiAiAdapter', () => {
+  it('applies the MiniMax M4 output limit without reducing the context window', async () => {
+    if (minimaxM4Catalog === null) throw new Error('Invalid MiniMax M4 catalog fixture')
+    const descriptor = toPiModel(minimaxM4Catalog, 'polza', baseUrl)
+    expect.soft(descriptor).toMatchObject({ contextWindow: 1_000_000, maxTokens: 262_144 })
+    expect(toPiModel({ ...minimaxM4Catalog, maxCompletionTokens: 8192 }, 'polza', baseUrl).maxTokens).toBe(8192)
+    expect(toPiModel({ ...minimaxM4Catalog, id: 'example/other' }, 'polza', baseUrl).maxTokens).toBe(524_288)
+    const call = await adapter().prepareCall('polza', minimaxM4Id)
+    for (const [requested, expected] of [[524_288, 262_144], [4096, 4096]]) {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of call.stream({
+        provider: 'polza', model: minimaxM4Id, maxTokens: requested,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'MiniMax wire test' }] }],
+      } as never)) chunks.push(chunk)
+      expect(requests.at(-1)?.body).toMatchObject({ model: minimaxM4Id, max_tokens: expected })
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    }
+  })
+
   it('preserves a finite 1 MiB image budget on both Harness adapter contracts', () => {
     const profile = buildPolzaProfile({ models: [], keyRef: credentialRef('POLZA_API_KEY') })
     expect(profile).toMatchObject({

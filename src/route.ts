@@ -8,7 +8,7 @@ import { POLZA_PROVIDER_ID } from './contract.ts'
 import { gatewayFetch, gatewayRequest } from './gateway-errors.ts'
 import type { PolzaModelProvider } from './contract.ts'
 import type { ReasoningLevel } from './reasoning.ts'
-import { FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_TOKENS, polzaCompat } from './models.ts'
+import { FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_TOKENS, polzaCompat, upstreamMaxOutputTokens } from './models.ts'
 
 /** Учётки pi-ai этому маршруту не нужны: ключ приходит опцией запроса. */
 class NoCredentials implements CredentialStore {
@@ -84,12 +84,17 @@ export function buildPolzaProfile(input: PolzaProfileInput): ResolvedPiAiProvide
     const selected = input.modelProviders?.(modelId) ?? []
     const request = gatewayRequest()
     const entries = input.providerDetails?.(modelId)
-    if (selected.length === 0 && request === undefined) return options
+    const maxOutputTokens = upstreamMaxOutputTokens(modelId)
+    if (selected.length === 0 && request === undefined && maxOutputTokens === undefined) return options
     return {
       ...options,
       onPayload: async (payload: unknown, model: Model<Api>) => {
         const original = await options?.onPayload?.(payload, model) ?? payload
         const body = { ...original as Record<string, unknown> }
+        // Explicit per-call overrides can exceed the model descriptor.
+        if (maxOutputTokens !== undefined && typeof body.max_tokens === 'number') {
+          body.max_tokens = Math.min(body.max_tokens, maxOutputTokens)
+        }
         const effort = request?.reasoningEffort
         if (request !== undefined) {
           // PiAiAdapter passes both "off" and no selection as undefined to pi-ai.
