@@ -12,6 +12,11 @@ const DEFAULT_EFFORTS = ['low', 'medium', 'high'] as const
 export const FALLBACK_CONTEXT_WINDOW = 128_000
 export const FALLBACK_MAX_TOKENS = 32_000
 
+/** MiniMax rejects larger output limits even when the Polza catalog advertises 524,288. */
+export function upstreamMaxOutputTokens(modelId: string): number | undefined {
+  return modelId === 'minimax/minimax-m4' ? 262_144 : undefined
+}
+
 /**
  * Chat Completions Пользы — диалект OpenRouter: `reasoning: { effort }`,
  * `max_tokens`, `cache_control` в сообщениях для моделей Anthropic,
@@ -76,7 +81,11 @@ export function toPiModel(model: PolzaCatalogModel, provider: string, baseUrl: s
     reasoning: levels !== undefined,
     ...levels === undefined ? {} : { thinkingLevelMap: levels },
     contextWindow,
-    maxTokens: Math.min(model.maxCompletionTokens ?? FALLBACK_MAX_TOKENS, contextWindow),
+    maxTokens: Math.min(
+      model.maxCompletionTokens ?? FALLBACK_MAX_TOKENS,
+      contextWindow,
+      upstreamMaxOutputTokens(model.id) ?? Infinity,
+    ),
     compat: polzaCompat(model.id),
   } as Model<Api>
 }
