@@ -1,4 +1,4 @@
-# Раз в день: вышла ли новая версия DeepSeek Harness (@deepseek-ai/dsh-llm-pi-ai в npm).
+# Раз в день: вышла ли новая версия DeepSeek Harness (@deepseek-ai/dsh в npm).
 # Если да — ставит пакеты harness этой версии и гоняет типы и тесты. Падение = issue.
 name: harness-compat
 on:
@@ -20,19 +20,16 @@ jobs:
         id: v
         run: |
           pinned=$(node -p 'require("./package.json").devDependencies["@deepseek-ai/dsh-llm-pi-ai"]')
-          latest=$(npm view @deepseek-ai/dsh-llm-pi-ai dist-tags.next 2>/dev/null || npm view @deepseek-ai/dsh-llm-pi-ai version)
+          latest=$(npm view @deepseek-ai/dsh dist-tags.next)
+          if [ -z "$latest" ]; then latest=$(npm view @deepseek-ai/dsh@latest version); fi
           echo "pinned=$pinned" >> "$GITHUB_OUTPUT"; echo "latest=$latest" >> "$GITHUB_OUTPUT"
           echo "pinned=$pinned latest=$latest"
       - name: Проверка на новой версии
         if: steps.v.outputs.latest != steps.v.outputs.pinned
+        env:
+          HARNESS_VERSION: ${{ steps.v.outputs.latest }}
         run: |
-          # Поднимаем пакеты harness и в dev-, и в peer-зависимостях: иначе peer на старой версии даёт ERESOLVE,
-          # и проверка падает до типов (так было на rc.2/rc.3).
-          V=${{ steps.v.outputs.latest }} node -e '
-            const fs = require("fs"); const p = JSON.parse(fs.readFileSync("package.json"))
-            for (const k of ["devDependencies", "peerDependencies"])
-              for (const n in p[k] ?? {}) if (n.startsWith("@deepseek-ai/dsh-")) p[k][n] = process.env.V
-            fs.writeFileSync("package.json", JSON.stringify(p, null, 2))'
+          node scripts/prepare-harness-compat.mjs "$HARNESS_VERSION"
           rm package-lock.json
           npm install --no-audit --no-fund
           npm run typecheck && npm test && npm run build

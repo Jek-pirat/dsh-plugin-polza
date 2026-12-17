@@ -133,7 +133,13 @@ export async function* withGatewayErrors(
   } catch (error) {
     if (error instanceof LlmError) {
       const failure = displayFailure(error.failure, state, report)
-      if (failure !== error.failure) throw new LlmError(failure.message, failure.code, failure)
+      if (failure !== error.failure) {
+        if ('fromFailure' in LlmError && typeof LlmError.fromFailure === 'function') {
+          throw LlmError.fromFailure(failure, { cause: error })
+        }
+        // Older Harness releases accept plugin-specific codes in the constructor.
+        throw new LlmError(failure.message, failure.code as ConstructorParameters<typeof LlmError>[1], failure)
+      }
     }
     throw error
   } finally {

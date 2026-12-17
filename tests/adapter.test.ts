@@ -138,10 +138,11 @@ describe('polza route on PiAiAdapter', () => {
     } as never)) chunks.push(chunk)
     expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
     expect(readImageRequest).toHaveBeenCalledTimes(1)
-    const target = readImageRequest.mock.calls[0]?.[1]
+    const target: { maxImageBytes?: number; maxBytes?: number } | undefined = readImageRequest.mock.calls[0]?.[1]
     expect(target).toMatchObject({ width: 32, height: 32 })
-    const byteLimit = target && ('maxImageBytes' in target ? target.maxImageBytes : target.maxBytes)
-    expect(byteLimit).toBe(1024 * 1024)
+    const byteLimit = target?.maxImageBytes ?? target?.maxBytes
+    // Newer Harness versions round the per-image base64 allocation down to a full group.
+    expect([1024 * 1024, 1024 * 1024 - 1]).toContain(byteLimit)
     expect(requests.slice(before)).toHaveLength(1)
     expect(requests.at(-1)?.body.messages).toEqual(expect.arrayContaining([expect.objectContaining({
       role: 'user', content: expect.arrayContaining([{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + png } }]),
