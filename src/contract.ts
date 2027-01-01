@@ -36,6 +36,8 @@ export interface PolzaProviderPrice {
 
 export interface PolzaModelProvider {
   name: string;
+  contextLength?: number;
+  maxCompletionTokens?: number;
   price: PolzaProviderPrice | null;
   unofficial: boolean;
   hasRequestPrice?: boolean;
@@ -123,8 +125,16 @@ function reasoningFromProvider(
   };
 }
 
+const tokenLimit = z.number().int().positive().nullish().catch(null);
+
+function smallerLimit(a: number | undefined, b: number | null | undefined) {
+  return b == null ? a : a === undefined ? b : Math.min(a, b);
+}
+
 const modelProviderSchema = z.object({
   name: z.string().min(1),
+  context_length: tokenLimit,
+  max_completion_tokens: tokenLimit,
   is_unofficial: z.boolean().nullish().catch(null),
   pricing: pricingSchema.pick({ prompt_per_million: true, completion_per_million: true, input_cache_read_per_million: true, input_cache_write_per_million: true, currency: true, per_request: true, request: true }).nullish().catch(null),
   reasoning: reasoningSchema.catch(null),
@@ -156,6 +166,8 @@ export function parsePolzaModelProviders(raw: unknown): PolzaModelProvider[] {
     const reasoningLevels = declaredReasoningLevels(efforts, mandatory);
     providers.set(name, {
       name, price: previous?.price ?? price,
+      contextLength: smallerLimit(previous?.contextLength, parsed.data.context_length),
+      maxCompletionTokens: smallerLimit(previous?.maxCompletionTokens, parsed.data.max_completion_tokens),
       unofficial: previous?.unofficial === true || is_unofficial === true,
       reasoningLevels: previous?.reasoningLevels.length ? previous.reasoningLevels : reasoningLevels,
       ...((pricing?.per_request ?? 0) > 0 || (pricing?.request ?? 0) > 0 || previous?.hasRequestPrice === true ? { hasRequestPrice: true } : {}),
@@ -171,8 +183,8 @@ const catalogEntrySchema = z
     name: z.string().catch(""),
     type: z.string().catch("chat"),
     short_description: z.string().nullish(),
-    context_length: z.number().nullish(),
-    max_completion_tokens: z.number().nullish(),
+    context_length: tokenLimit,
+    max_completion_tokens: tokenLimit,
     is_fz152_compliant: z.boolean().catch(false),
     stores_data_in_russia: z.boolean().catch(false),
     icon_provider_slug: z.string().nullish(),
@@ -187,8 +199,8 @@ const catalogEntrySchema = z
         reasoning: reasoningSchema.catch(null),
         capabilities: reasoningCapabilitiesSchema,
         supported_parameters: z.array(z.string()).nullish(),
-        context_length: z.number().nullish(),
-        max_completion_tokens: z.number().nullish(),
+        context_length: tokenLimit,
+        max_completion_tokens: tokenLimit,
         is_fz152_compliant: z.boolean().nullish(),
         stores_data_in_russia: z.boolean().nullish(),
       })

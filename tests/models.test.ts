@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { parsePolzaCatalog, parsePolzaCatalogEntry } from '../src/contract.ts'
-import { polzaCompat, thinkingLevelMap, toPiModel } from '../src/models.ts'
+import { parsePolzaCatalog, parsePolzaCatalogEntry, parsePolzaModelProviders } from '../src/contract.ts'
+import { polzaCompat, routeLimits, thinkingLevelMap, toPiModel } from '../src/models.ts'
 
 const catalog = parsePolzaCatalog(JSON.parse(readFileSync(new URL('./fixtures/catalog.json', import.meta.url), 'utf8')))
 const byId = (id: string) => {
@@ -11,6 +11,27 @@ const byId = (id: string) => {
 }
 
 describe('catalog → pi-ai model', () => {
+  it('resolves each limit independently and keeps the safe intersection of explicit fallbacks', () => {
+    const model = parsePolzaCatalogEntry({
+      id: 'vendor/model', context_length: 0, max_completion_tokens: 1.5,
+      top_provider: { context_length: 300_003, max_completion_tokens: 45_001 },
+    })!
+    const providers = parsePolzaModelProviders([
+      { name: 'a', context_length: 400_007, max_completion_tokens: null },
+      { name: 'a', context_length: 500_000, max_completion_tokens: 40_005 },
+      { name: 'b', context_length: 100_003, max_completion_tokens: -1 },
+      { name: 'c', context_length: 1.2, max_completion_tokens: 55_003 },
+      { name: 'invalid', context_length: 0, max_completion_tokens: Number.MAX_SAFE_INTEGER + 1 },
+    ])
+    expect(routeLimits(model, ['a'], providers)).toEqual({ contextWindow: 400_007, maxTokens: 40_005 })
+    expect(routeLimits(model, ['b'], providers)).toEqual({ contextWindow: 100_003, maxTokens: 45_001 })
+    expect(routeLimits(model, ['c'], providers)).toEqual({ contextWindow: 300_003, maxTokens: 55_003 })
+    expect(routeLimits(model, ['a', 'b'], providers)).toEqual({ contextWindow: 100_003, maxTokens: 40_005 })
+    expect(routeLimits(model, ['a', 'missing'], providers)).toEqual({ contextWindow: 300_003, maxTokens: 40_005 })
+    expect(routeLimits(model, ['invalid'], providers)).toEqual({ contextWindow: 300_003, maxTokens: 45_001 })
+    expect(routeLimits({ id: model.id, contextLength: null, maxCompletionTokens: null })).toEqual({ contextWindow: 128_000, maxTokens: 32_000 })
+  })
+
   it('uses the top provider levels when the model list has no root reasoning object', () => {
     const model = parsePolzaCatalogEntry({
       id: 'deepseek/fixture', name: 'DeepSeek',

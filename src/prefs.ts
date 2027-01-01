@@ -23,7 +23,7 @@ export class PrefsStore {
   private value: PolzaPrefs = { ...DEFAULTS }
   private pending = Promise.resolve()
 
-  constructor(private readonly path: string) {}
+  constructor(private readonly path: string, private readonly onProvidersChange?: () => void) {}
 
   current(): PolzaPrefs { return this.value }
 
@@ -32,12 +32,13 @@ export class PrefsStore {
       try {
         this.value = normalize({ ...DEFAULTS, ...JSON.parse(await readFile(this.path, 'utf8')) as object })
       } catch { /* по умолчанию */ }
+      if (Object.keys(this.value.modelProviders).length) this.onProvidersChange?.()
     })
     return this.pending
   }
 
   update(patch: Partial<Omit<PolzaPrefs, 'modelProviders'>>): Promise<PolzaPrefs> {
-    return this.transact(current => normalize({ ...current, ...patch, modelProviders: current.modelProviders }))
+    return this.transact(current => ({ ...normalize({ ...current, ...patch }), modelProviders: current.modelProviders }))
   }
 
   setModelProviders(model: string, providers: readonly string[]): Promise<PolzaPrefs> {
@@ -61,7 +62,9 @@ export class PrefsStore {
     const operation = this.pending.then(async () => {
       const next = update(this.value)
       await writeFileAtomic(this.path, `${JSON.stringify(next, null, 2)}\n`)
+      const changed = next.modelProviders !== this.value.modelProviders
       this.value = next
+      if (changed) this.onProvidersChange?.()
       return next
     })
     this.pending = operation.then(() => {}, () => {})

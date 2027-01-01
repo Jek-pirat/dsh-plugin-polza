@@ -1,11 +1,16 @@
 // Реальный PiAiAdapter из dsh-llm-pi-ai против фейковой Пользы (SSE Chat Completions).
 import { createServer } from 'node:http'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { ImageAttachmentRef, ImageRequestTarget } from '@deepseek-ai/dsh-attachment/types'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
-import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmRuntime, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { apply, type Config } from '../src/index.ts'
 import { readFileSync } from 'node:fs'
 import { parsePolzaCatalog, parsePolzaCatalogEntry } from '../src/contract.ts'
 import type { PolzaModelProvider } from '../src/contract.ts'
@@ -19,6 +24,8 @@ let baseUrl = ''
 const balanceMessage = 'Недостаточно средств. Требуется: 1 ₽, доступно: 0,40 ₽ (баланс: 0,40 ₽)'
 const keyLimitMessage = 'Достигнут дневной лимит по сумме. Доступно: 0,40 ₽'
 const testApiKey = 'pza_test_key_123456'
+const deepseekId = 'deepseek/deepseek-v4.1-flash-1214'
+const card = { id: deepseekId, context_length: 1_050_000, max_completion_tokens: 393_200 }
 const minimaxM4Id = 'minimax/minimax-m4'
 const minimaxM4Catalog = parsePolzaCatalogEntry({
   id: minimaxM4Id, name: 'MiniMax: MiniMax M4', context_length: 1_000_000, max_completion_tokens: 524_288,
@@ -38,6 +45,16 @@ const gatewayFailures = [
   { name: 'sse', status: 200, stream: true, payload: { error: { message: 'Quota exhausted upstream' } }, message: 'Недостаточно средств или исчерпана квота. Пополните баланс или выберите другую модель.', code: 'POLZA_QUOTA' },
 ]
 const server = createServer((req, res) => {
+  if (req.method === 'GET') {
+    res.setHeader('content-type', 'application/json')
+    if (req.url === '/api/v1/models?type=chat') return res.end(JSON.stringify({ data: [card] }))
+    if (req.url === '/api/v1/models/' + deepseekId) return res.end(JSON.stringify({ data: { ...card, providers: [
+      { name: 'deepseek', context_length: 1_048_576, max_completion_tokens: 393_216 },
+      { name: 'backup', context_length: 800_000, max_completion_tokens: 32_768 },
+    ] } }))
+    res.writeHead(404).end()
+    return
+  }
   let raw = ''
   req.on('data', (chunk: Buffer) => { raw += chunk.toString() })
   req.on('end', () => {
@@ -91,6 +108,102 @@ function adapter(
 }
 
 describe('polza route on PiAiAdapter', () => {
+  it('keeps Harness metadata, prepared routing and wire caps consistent across selection changes', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'polza-limits-'))
+    const cleanup: (() => void)[] = []
+    vi.stubEnv('DSH_HOME', home)
+    try {
+      await mkdir(join(home, 'polza'))
+      await writeFile(join(home, 'polza', 'settings.json'), JSON.stringify({ modelProviders: { [deepseekId]: ['deepseek'] } }))
+      const llm = new LlmRuntime(new Context())
+      let save!: (request: Request) => Promise<Response>
+      // Mount only the credentials and settings endpoints, without a Desktop profile.
+      const ctx = {
+        llm, fiber: {}, logger: console, emit() {}, on() {},
+        get: () => ({ resolve: async () => ({ value: testApiKey }) }),
+        inject(keys: string[], mount: (ctx: unknown) => void) {
+          if (keys.length === 1 && ['connection', 'credentials'].includes(keys[0]!)) mount(this)
+        },
+        effect(start: () => void | (() => void), label?: string) {
+          if (label === 'polza: spend ledger') return
+          const stop = start()
+          if (stop) cleanup.push(stop)
+        },
+        connection: { fetch: { register(route: { path: string; fetch: typeof save }) {
+          if (route.path === '/api/polza/model-providers') save = route.fetch
+        } } },
+      }
+      apply(ctx as unknown as Context, {
+        baseURL: baseUrl.replace(/\/v1$/u, ''), models: { get: () => [deepseekId] },
+        apiKeyEnv: { get: () => 'POLZA_TEST' }, catalogTtlHours: 6,
+      } as Config)
+      const select = async (providers: string[]) => {
+        const response = await save(new Request(baseUrl + '/model-providers?model=' + deepseekId, {
+          method: 'POST', body: JSON.stringify({ providers }),
+        }))
+        expect(response.status).toBe(200)
+      }
+      const route = { provider: 'polza', model: deepseekId }
+      const send = async (call: Awaited<ReturnType<typeof llm.prepareCall>>, length = 10) => {
+        const chunks: StreamChunk[] = []
+        for await (const chunk of call.stream({
+          ...call.config, messages: [{ role: 'user', content: [{ type: 'text', text: 'a'.repeat(length) }] }],
+        } as never)) chunks.push(chunk)
+        expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+        return requests.at(-1)!.body
+      }
+      await expect(llm.resolveModelInfo('polza', deepseekId)).resolves.toMatchObject({
+        context: { contextWindow: 1_048_576 }, defaultMaxTokens: 393_216,
+      })
+      const prepared = await llm.prepareCall(route)
+      expect(prepared).toMatchObject({ context: { contextWindow: 1_048_576 }, config: { maxTokens: 393_216 }, adapterDefaults: { maxTokens: true } })
+      await select(['backup', 'deepseek'])
+      expect(await send(prepared)).toMatchObject({ model: deepseekId, max_tokens: 393_216, provider: { only: ['deepseek'] } })
+      await expect(llm.resolveModelInfo('polza', deepseekId)).resolves.toMatchObject({
+        context: { contextWindow: 800_000 }, defaultMaxTokens: 32_768,
+      })
+      expect((await llm.listModels('polza'))[0]?.description).toContain('800000')
+      expect(await send(await llm.prepareCall({ ...route, maxTokens: 400_000 }))).toMatchObject({
+        max_tokens: 32_768, provider: { only: ['backup', 'deepseek'], order: ['backup', 'deepseek'], allow_fallbacks: true },
+      })
+      await select([])
+      const auto = await llm.prepareCall(route)
+      expect(auto).toMatchObject({ context: { contextWindow: 1_050_000 }, config: { maxTokens: 393_200 } })
+      const body = await send(auto)
+      expect(body.max_tokens).toBe(393_200)
+      expect(body).not.toHaveProperty('provider')
+      await select(['deepseek'])
+      expect((await send(await llm.prepareCall({ ...route, maxTokens: 4096 }))).max_tokens).toBe(4096)
+      const long = await send(await llm.prepareCall(route), 3_200_000)
+      expect(long.max_tokens).toBeGreaterThan(0)
+      expect(long.max_tokens).toBeLessThanOrEqual(1_048_576 - 800_008)
+    } finally {
+      for (const stop of cleanup) stop()
+      vi.unstubAllEnvs()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('does not reserve the entire context as the Harness default when the output capability fills it', async () => {
+    const model = parsePolzaCatalogEntry({ id: 'vendor/full', context_length: 262_144, max_completion_tokens: 262_144 })!
+    const descriptor = toPiModel(model, 'polza', baseUrl)
+    const profile = buildPolzaProfile({ models: [descriptor], keyRef: credentialRef('POLZA_TEST') })
+    expect(descriptor.maxTokens).toBe(262_144)
+    expect(profile.configuredMaxTokens.get(model.id)).toBe(32_000)
+    const llm = new PiAiAdapter({ profiles: () => new Map([['polza', profile]]), resolveApiKey: async () => testApiKey, auth: POLZA_AUTH })
+    const call = await llm.prepareCall('polza', model.id)
+    expect(call.model.defaultMaxTokens).toBe(32_000)
+    for (const [maxTokens, expected] of [[undefined, 32_000], [64_000, 64_000]]) {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of call.stream({
+        provider: 'polza', model: model.id, maxTokens,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }],
+      } as never)) chunks.push(chunk)
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+      expect(requests.at(-1)?.body.max_tokens).toBe(expected)
+    }
+  })
+
   it('applies the MiniMax M4 output limit without reducing the context window', async () => {
     if (minimaxM4Catalog === null) throw new Error('Invalid MiniMax M4 catalog fixture')
     const descriptor = toPiModel(minimaxM4Catalog, 'polza', baseUrl)

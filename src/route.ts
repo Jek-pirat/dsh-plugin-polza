@@ -8,7 +8,7 @@ import { POLZA_PROVIDER_ID } from './contract.ts'
 import { gatewayFetch, gatewayRequest } from './gateway-errors.ts'
 import type { PolzaModelProvider } from './contract.ts'
 import type { ReasoningLevel } from './reasoning.ts'
-import { FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_TOKENS, polzaCompat, upstreamMaxOutputTokens } from './models.ts'
+import { FALLBACK_MAX_TOKENS, polzaCompat, routeLimits } from './models.ts'
 
 /** Учётки pi-ai этому маршруту не нужны: ключ приходит опцией запроса. */
 class NoCredentials implements CredentialStore {
@@ -39,13 +39,25 @@ function harnessApiKeyAuth(): Provider['auth'] {
 }
 
 /** Модель из белого списка, которой ещё нет в каталоге (каталог не загрузился). */
-export function fallbackModel(id: string, provider: string, baseUrl: string): Model<Api> {
+export function fallbackModel(id: string, provider: string, baseUrl: string, limits = routeLimits({ id })): Model<Api> {
   return {
     id, name: id, api: 'openai-completions', provider, baseUrl,
     input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    reasoning: false, contextWindow: FALLBACK_CONTEXT_WINDOW, maxTokens: FALLBACK_MAX_TOKENS,
+    reasoning: false, ...limits,
     compat: polzaCompat(id),
   } as Model<Api>
+}
+
+// Keep pi-ai's existing request default (the route ceiling) when possible.
+// Harness 0.3 reserves the entire default before compaction, then needs 65,536
+// headroom and 16% of the remaining budget for the tail. A full-window output
+// capability would disable pressure checks. Never reduce the capability itself.
+function requestDefault({ contextWindow, maxTokens }: Model<Api>): number {
+  const minBudget = Math.floor(65_536 / (1 - 0.16)) + 1
+  if (contextWindow - maxTokens >= minBudget) return maxTokens
+  // Smaller windows need a custom headroom policy in 0.3 regardless of the cap.
+  const available = contextWindow > minBudget ? contextWindow - minBudget : Math.floor(contextWindow / 2)
+  return Math.min(maxTokens, FALLBACK_MAX_TOKENS, Math.max(1, available))
 }
 
 // The plugin supplies a resolved profile directly, so the runtime cannot fill its defaults.
@@ -77,24 +89,25 @@ export function buildPolzaProfile(input: PolzaProfileInput): ResolvedPiAiProvide
   const displayName = input.displayName ?? 'Polza'
   const api = openAICompletionsApi()
   const models = [...input.models]
-  function withProvider<T extends { onPayload?: (payload: unknown, model: Model<Api>) => unknown }>(
-    modelId: string,
+  const configuredMaxTokens = new Map(models.map(model => [model.id, requestDefault(model)]))
+  function withProvider<T extends { onPayload?: (payload: unknown, model: Model<Api>) => unknown; maxTokens?: number }>(
+    descriptor: Model<Api>,
     options?: T,
-  ): T | undefined {
+  ): T {
+    const modelId = descriptor.id
     const selected = input.modelProviders?.(modelId) ?? []
     const request = gatewayRequest()
     const entries = input.providerDetails?.(modelId)
-    const maxOutputTokens = upstreamMaxOutputTokens(modelId)
-    if (selected.length === 0 && request === undefined && maxOutputTokens === undefined) return options
+    const requested = options?.maxTokens ?? configuredMaxTokens.get(modelId) ?? descriptor.maxTokens
+    const maxTokens = Math.min(requested, descriptor.maxTokens)
     return {
       ...options,
+      maxTokens,
       onPayload: async (payload: unknown, model: Model<Api>) => {
         const original = await options?.onPayload?.(payload, model) ?? payload
         const body = { ...original as Record<string, unknown> }
-        // Explicit per-call overrides can exceed the model descriptor.
-        if (maxOutputTokens !== undefined && typeof body.max_tokens === 'number') {
-          body.max_tokens = Math.min(body.max_tokens, maxOutputTokens)
-        }
+        // A payload hook must not undo the model or per-call ceiling.
+        if (typeof body.max_tokens === 'number') body.max_tokens = Math.min(body.max_tokens, maxTokens)
         const effort = request?.reasoningEffort
         if (request !== undefined) {
           // PiAiAdapter passes both "off" and no selection as undefined to pi-ai.
@@ -126,11 +139,11 @@ export function buildPolzaProfile(input: PolzaProfileInput): ResolvedPiAiProvide
     auth: harnessApiKeyAuth(),
     getModels: () => models,
     stream: (model, context, options) => api.stream(routedModel(model), context, {
-      ...withProvider(model.id, options),
+      ...withProvider(model, options),
       fetch: gatewayFetch(options?.fetch ?? globalThis.fetch, options?.apiKey),
     }),
     streamSimple: (model, context, options) => api.streamSimple(routedModel(model), context, {
-      ...withProvider(model.id, options),
+      ...withProvider(model, options),
       fetch: gatewayFetch(options?.fetch ?? globalThis.fetch, options?.apiKey),
     }),
   } as Provider
@@ -145,6 +158,6 @@ export function buildPolzaProfile(input: PolzaProfileInput): ResolvedPiAiProvide
     retryPolicy: resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, input.retryPath ?? 'llm-polza.retryPolicy'),
     piProvider,
     modelErrors: new Map(),
-    configuredMaxTokens: new Map(),
+    configuredMaxTokens,
   }
 }

@@ -37,8 +37,8 @@ import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import { PolzaCatalogStore, trimSlash } from './catalog.ts'
 import { POLZA_DEFAULT_BASE_URL, POLZA_PROVIDER_ID, POLZA_STARTER_MODELS } from './contract.ts'
-import type { PolzaCatalogModel } from './contract.ts'
-import { describe, modelBadge, toPiModel } from './models.ts'
+import type { PolzaCatalogModel, PolzaModelProvider } from './contract.ts'
+import { describe, modelBadge, routeLimits, toPiModel } from './models.ts'
 import { buildPolzaProfile, fallbackModel, POLZA_AUTH } from './route.ts'
 import { registerPolzaCommand } from './commands.ts'
 import { WhitelistStore } from './whitelist.ts'
@@ -91,7 +91,7 @@ class PolzaAdapter extends PiAiAdapter {
     options: ConstructorParameters<typeof PiAiAdapter>[0],
     private readonly catalogEntry: (id: string) => PolzaCatalogModel | undefined,
     private readonly hooks: {
-      loadProviders: (model: string) => Promise<unknown>
+      loadProviders: (model: string, selectedOnly?: boolean) => Promise<unknown>
       billing: (alert: BillingAlert) => void
       usage: (options: GenerateOptions, chunk: StreamChunk, metadata: GatewayMetadata) => void
       chatRoute: () => Promise<ChatRoute>
@@ -120,6 +120,12 @@ class PolzaAdapter extends PiAiAdapter {
     signal?.throwIfAborted()
     const prepared = await super.prepareCall(provider, model, signal)
     return { model: prepared.model, stream: options => this.wrap(options, () => prepared.stream(options)) }
+  }
+
+  override async resolveModel(provider: string, model: string, signal?: AbortSignal) {
+    await this.hooks.loadProviders(model, true)
+    signal?.throwIfAborted()
+    return super.resolveModel(provider, model, signal)
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
@@ -173,7 +179,7 @@ export function apply(ctx: Context, config: Config): void {
     () => { memo = undefined; modelsUpdated() },
   )
 
-  const prefs = new PrefsStore(join(dshHome(), 'polza', 'settings.json'))
+  const prefs = new PrefsStore(join(dshHome(), 'polza', 'settings.json'), () => { memo = undefined; modelsUpdated() })
   const prefsReady = prefs.load()
   let update: UpdateResult = { status: 'unsupported' }
   let checkUpdates: (() => Promise<void>) | undefined
@@ -208,17 +214,22 @@ export function apply(ctx: Context, config: Config): void {
     const whitelist = models.current()
     if (memo?.whitelist === whitelist) return memo.profiles
     const loaded = catalog.current().length > 0
+    // Keep a prepared call's provider order and capabilities on the same snapshot.
+    const selected = prefs.current().modelProviders
+    const details = new Map<string, readonly PolzaModelProvider[]>()
     const routeModels: Model<Api>[] = []
     for (const id of new Set(whitelist)) {
       const entry = catalog.get(id)
+      const providers = catalog.currentProviders(id)
+      if (providers) details.set(id, providers)
+      const limits = routeLimits(entry ?? { id }, selected[id], providers)
       if (entry !== undefined) {
-        const providers = catalog.currentProviders(id)
         const levels = providers?.length
-          ? providerReasoningLevels(new Map(providers.map(({ name, reasoningLevels }) => [name, reasoningLevels])))
+          ? providerReasoningLevels(new Map(providers.map(({ name, reasoningLevels }) => [name, reasoningLevels])), selected[id])
           : undefined
-        routeModels.push(toPiModel(entry, PROVIDER, inferenceUrl, levels))
+        routeModels.push(toPiModel(entry, PROVIDER, inferenceUrl, levels, limits))
       }
-      else if (!loaded) routeModels.push(fallbackModel(id, PROVIDER, inferenceUrl))
+      else if (!loaded) routeModels.push(fallbackModel(id, PROVIDER, inferenceUrl, limits))
       else if (!reportedMissing.has(id)) {
         reportedMissing.add(id)
         ctx.logger.warn(`${LOG} модели «${id}» нет в каталоге Пользы — пропущена`)
@@ -226,8 +237,8 @@ export function apply(ctx: Context, config: Config): void {
     }
     const profile = buildPolzaProfile({
       models: routeModels, keyRef: keyRef(), retryPath: `${name}.retryPolicy`,
-      modelProviders: id => prefs.current().modelProviders[id],
-      providerDetails: id => catalog.currentProviders(id),
+      modelProviders: id => selected[id],
+      providerDetails: id => details.get(id),
     })
     memo = { whitelist, profiles: new Map([[PROVIDER, profile]]) }
     return memo.profiles
@@ -271,10 +282,17 @@ export function apply(ctx: Context, config: Config): void {
     onReplayDegrade: ({ model, reason }) => {
       ctx.logger.warn(`${LOG} история ${model}: replay недоступен, отправляю нейтральный контент (${reason})`)
     },
-  }, id => catalog.get(id), {
-    loadProviders: model => models.current().includes(model)
-      ? catalog.loadProviders(model).catch(() => undefined)
-      : Promise.resolve(),
+  }, id => {
+    const entry = catalog.get(id)
+    if (!entry) return undefined
+    const limits = routeLimits(entry, prefs.current().modelProviders[id], catalog.currentProviders(id))
+    return { ...entry, contextLength: limits.contextWindow }
+  }, {
+    loadProviders: async (model, selectedOnly) => {
+      await Promise.all([prefsReady, modelsReady])
+      if (!models.current().includes(model) || (selectedOnly && !prefs.current().modelProviders[model]?.length)) return
+      await catalog.loadProviders(model).catch(() => undefined)
+    },
     billing: (alert) => { api.reportBilling(alert) },
     usage: (options, chunk, metadata) => { api.reportUsage(options, chunk, metadata) },
     chatRoute: async () => {
